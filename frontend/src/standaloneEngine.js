@@ -176,6 +176,25 @@ function scanPagesTextClient(pages, customAttributes = []) {
   return { detections, risk_score, risk_level, category_breakdown: breakdown };
 }
 
+let _ocrWorkerPromise = null;
+async function getOcrWorker() {
+  if (!_ocrWorkerPromise) {
+    _ocrWorkerPromise = Tesseract.createWorker('eng');
+  }
+  return _ocrWorkerPromise;
+}
+
+async function runOcrWithTimeout(canvas, timeoutMs = 25000) {
+  const worker = await Promise.race([
+    getOcrWorker(),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('OCR model load timeout')), timeoutMs)),
+  ]);
+  return Promise.race([
+    worker.recognize(canvas),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('OCR recognize timeout')), timeoutMs)),
+  ]);
+}
+
 async function extractPdfPagesWithOcr(arrayBuffer) {
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer.slice(0) }).promise;
   const pagesData = [];
@@ -184,7 +203,7 @@ async function extractPdfPagesWithOcr(arrayBuffer) {
 
   for (let pNum = 1; pNum <= pdf.numPages; pNum++) {
     const page = await pdf.getPage(pNum);
-    const viewport = page.getViewport({ scale: 2.2 });
+    const viewport = page.getViewport({ scale: 1.6 });
     const canvas = document.createElement('canvas');
     canvas.width = viewport.width;
     canvas.height = viewport.height;
@@ -201,29 +220,37 @@ async function extractPdfPagesWithOcr(arrayBuffer) {
     let text = layerText;
     let words = [];
 
-    // Run real browser OCR (Tesseract.js) to get exact pixel bounding boxes for masking
-    usedOcr = true;
-    const ocrRes = await Tesseract.recognize(canvas, 'eng');
-    const ocrText = (ocrRes.data?.text || '').trim();
-    if (layerText.length < 15) {
-      text = ocrText;
-    } else if (ocrText.length > 0) {
-      text = `${layerText}\n${ocrText}`;
-    }
-
-    const ocrWords = [];
-    for (const block of ocrRes.data?.blocks || []) {
-      for (const para of block.paragraphs || []) {
-        for (const line of para.lines || []) {
-          for (const w of line.words || []) {
-            if (w.text && w.bbox) {
-              ocrWords.push({ text: w.text, bbox: w.bbox });
+    if (layerText.length < 20) {
+      usedOcr = true;
+      try {
+        const ocrRes = await runOcrWithTimeout(canvas, 25000);
+        text = (ocrRes.data?.text || '').trim();
+        for (const block of ocrRes.data?.blocks || []) {
+          for (const para of block.paragraphs || []) {
+            for (const line of para.lines || []) {
+              for (const w of line.words || []) {
+                if (w.text && w.bbox) {
+                  words.push({ text: w.text, bbox: w.bbox });
+                }
+              }
             }
           }
         }
+      } catch {
+        text = layerText;
+      }
+    } else {
+      // Digital PDF: extract text-item bounding boxes directly from PDF.js (instant!)
+      for (const item of tc.items) {
+        if (!item.str || !item.str.trim()) continue;
+        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+        const x0 = tx[4];
+        const y1 = tx[5];
+        const h = Math.max(10, Math.hypot(tx[2], tx[3]));
+        const w = item.width * viewport.scale;
+        words.push({ text: item.str, bbox: { x0, y0: y1 - h, x1: x0 + w, y1: y1 + 2 } });
       }
     }
-    words = ocrWords;
 
     pagesData.push({
       page_number: pNum,
