@@ -1,0 +1,16 @@
+name: datavault_ai_mobile
+description: DataVault AI Mobile Companion for SME Document Privacy Scanning
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  file_picker: ^8.1.4
+
+flutter:
+  uses-material-design: true
