@@ -140,6 +140,9 @@ export const api = {
   clearConversation: (convId) => request(`/api/assistant/conversations/${convId}`, { method: 'DELETE' }),
   chatAssistant: (payload) => request('/api/assistant/chat', { method: 'POST', body: JSON.stringify(payload) }),
   fetchBlobUrl: async (path) => {
+    if (IS_GITHUB_PAGES) {
+      return handleStandaloneApi(path, { method: 'GET' });
+    }
     const res = await request(path, { method: 'GET' });
     const ct = res.headers?.get('content-type') || '';
     if (ct.includes('application/json')) {

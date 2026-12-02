@@ -127,7 +127,13 @@ export async function handleStandaloneApi(path, options = {}) {
 
   if (path === '/api/documents/upload' && method === 'POST') {
     const file = options.body.get('file');
-    const txt = await file.text().catch(() => '');
+    const dataUrl = await new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => resolve('');
+      reader.readAsDataURL(file);
+    });
+    const rawText = file.type.startsWith('text/') ? await file.text().catch(() => '') : '';
     const doc = {
       document_id: ++s.nextId,
       organization_id: currentUser.organization_id,
@@ -136,15 +142,26 @@ export async function handleStandaloneApi(path, options = {}) {
       file_size: file.size,
       status: 'Uploaded',
       uploaded_at: new Date().toISOString(),
-      raw_text: txt,
+      raw_text: rawText,
+      data_url: dataUrl,
       category: 'General Documents',
       folder_id: null,
       tags: [],
     };
     s.documents.push(doc);
     s.audits.push({ log_id: ++s.nextId, action: 'UPLOAD_DOCUMENT', severity: 'INFO', details: doc.file_name, created_at: new Date().toISOString() });
-    saveStore(s);
+    try { saveStore(s); } catch {}
     return doc;
+  }
+
+  if (path.match(/^\/api\/documents\/\d+\/preview/)) {
+    const docId = Number(path.split('/')[3]);
+    const doc = orgDocs.find((d) => d.document_id === docId);
+    if (!doc || !doc.data_url) return null;
+    if (doc.file_type === 'PDF') {
+      return { type: 'pdf_iframe', url: doc.data_url };
+    }
+    return { type: 'blob', url: doc.data_url };
   }
 
   if (path.match(/^\/api\/documents\/\d+\/scan$/) && method === 'POST') {

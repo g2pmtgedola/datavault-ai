@@ -227,6 +227,12 @@ export default function ScanResultView({ scanId, onBack }) {
                 alt="Document preview"
                 className="max-h-[540px] w-auto rounded-lg shadow-md border border-slate-200 bg-white"
               />
+            ) : preview?.type === 'pdf_iframe' ? (
+              <iframe
+                src={preview.url}
+                title="PDF Preview"
+                className="w-full h-[520px] rounded-lg border border-slate-200 bg-white"
+              />
             ) : preview?.type === 'json' ? (
               <pre className="w-full h-[460px] overflow-auto bg-white p-4 rounded-xl border border-slate-200 text-xs font-mono text-slate-700 whitespace-pre-wrap">
                 {preview.data.text_preview}
