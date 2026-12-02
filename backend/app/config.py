@@ -3,11 +3,12 @@ import secrets
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-STORAGE_DIR = BASE_DIR / "secure_storage"
+DATA_DIR = Path(os.getenv("DATAVAULT_DATA_DIR", str(BASE_DIR)))
+STORAGE_DIR = DATA_DIR / "secure_storage"
 ORIGINALS_DIR = STORAGE_DIR / "originals"
 MASKED_DIR = STORAGE_DIR / "masked"
 TEMP_DIR = STORAGE_DIR / "temp"
-KEYS_DIR = BASE_DIR / ".keys"
+KEYS_DIR = DATA_DIR / ".keys"
 
 for d in (STORAGE_DIR, ORIGINALS_DIR, MASKED_DIR, TEMP_DIR, KEYS_DIR):
     d.mkdir(parents=True, exist_ok=True)
@@ -40,7 +41,7 @@ ENTITY_HMAC_KEY: bytes = _load_or_create_key("entity_hmac.key", 32)
 
 DATABASE_URL: str = os.getenv(
     "DATAVAULT_DATABASE_URL",
-    f"sqlite:///{(BASE_DIR / 'datavault.db').as_posix()}",
+    f"sqlite:///{(DATA_DIR / 'datavault.db').as_posix()}",
 )
 
 MAX_UPLOAD_SIZE_BYTES: int = 15 * 1024 * 1024  # 15 MB

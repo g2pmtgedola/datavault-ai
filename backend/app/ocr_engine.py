@@ -54,13 +54,27 @@ def _preprocess_image_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
 
 def _run_windows_ocr(image_bytes: bytes) -> tuple[str, List[OcrWord], int, int]:
     """
-    Run Windows built-in WinRT OCR (Windows.Media.Ocr) via PowerShell.
+    Run OCR on image bytes:
+    - On Windows: uses built-in WinRT OCR (Windows.Media.Ocr).
+    - On Linux/Docker: uses `tesseract` CLI if installed.
     Returns (full_text, list_of_OcrWord, processed_width, processed_height).
     """
     processed, img_w, img_h = _preprocess_image_for_ocr(image_bytes)
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as img_tmp:
         img_tmp.write(processed)
         img_path = img_tmp.name
+
+    if os.name != "nt":
+        try:
+            proc = subprocess.run(
+                ["tesseract", img_path, "stdout", "--psm", "6"],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            return (proc.stdout or "").strip(), [], img_w, img_h
+        except Exception:
+            return "", [], img_w, img_h
 
     ps_script = f"""
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
