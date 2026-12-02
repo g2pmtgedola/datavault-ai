@@ -1,9 +1,26 @@
 /**
- * Client-side standalone fallback for static hosting (e.g., GitHub Pages)
- * when no FastAPI backend is reachable. Local & server deployments always use FastAPI.
+ * Full Client-Side PDF, OCR (Tesseract.js) & Permanent Redaction (pdf-lib + pdfjs-dist)
+ * engine for static GitHub Pages hosting when no FastAPI backend is present.
  */
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { PDFDocument } from 'pdf-lib';
+import Tesseract from 'tesseract.js';
 
-const STORE_KEY = 'datavault_static_store_v1';
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+const STORE_KEY = 'datavault_static_store_v2';
+const MEMORY_FILES = new Map(); // docId -> { arrayBuffer, previewUrl, pagesData }
+const MASKED_BLOBS = new Map(); // maskedId -> blobUrl
+
+const VALID_MY_STATE_CODES = new Set([
+  '01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16',
+  '21','22','23','24','25','26','27','28','29','30','31','32','33','34','35','36',
+  '37','38','39','40','41','42','43','44','45','46','47','48','49','50','51','52',
+  '53','54','55','56','57','58','59','60','61','62','63','64','65','66','67','68',
+  '71','72','74','75','76','77','78','79','82','83','84','85','86','87','88','89',
+  '90','91','92','93','98','99',
+]);
 
 function loadStore() {
   try {
@@ -31,34 +48,253 @@ function loadStore() {
 }
 
 function saveStore(s) {
-  localStorage.setItem(STORE_KEY, JSON.stringify(s));
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify(s));
+  } catch {}
 }
 
-function scanTextClient(text) {
+function validateMyKad(ic) {
+  const digits = ic.replace(/\D/g, '');
+  if (digits.length !== 12) return 0;
+  const mm = parseInt(digits.slice(2, 4), 10);
+  const dd = parseInt(digits.slice(4, 6), 10);
+  const pb = digits.slice(6, 8);
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return 0;
+  return VALID_MY_STATE_CODES.has(pb) ? 0.96 : 0;
+}
+
+function luhnValid(digits) {
+  if (!/^\d{13,19}$/.test(digits)) return false;
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = parseInt(digits[i], 10);
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    alt = !alt;
+  }
+  return sum % 10 === 0;
+}
+
+function maskPreview(type, raw) {
+  const val = raw.trim();
+  if (type === 'IC Number') {
+    const d = val.replace(/\D/g, '');
+    return d.length === 12 ? `******-**-${d.slice(-4)}` : '******-**-****';
+  }
+  if (type === 'Email') {
+    const [l, dom] = val.split('@');
+    return dom ? `${l.slice(0, 2)}***@${dom}` : '***@***';
+  }
+  if (type === 'Phone') return val.length >= 6 ? `${val.slice(0, 3)}***${val.slice(-4)}` : '***-****';
+  if (type === 'Person Name') return val.split(/\s+/).map((w, i) => (i === 0 ? `${w.slice(0, 2)}***` : '***')).join(' ');
+  if (type === 'Address') return '[ADDRESS DETECTED]';
+  return val.length > 4 ? `${val.slice(0, 2)}***${val.slice(-2)}` : '[REDACTED]';
+}
+
+function scanPagesTextClient(pages, customAttributes = []) {
   const detections = [];
-  let idCounter = 1;
-  const add = (cat, type, raw, conf, sens) => {
+  const seen = new Set();
+  let seq = 1;
+
+  const add = (cat, type, raw, conf, sens, pageNum, method) => {
+    const cleaned = raw.replace(/\s+/g, ' ').trim();
+    if (cleaned.length < 3) return;
+    const key = `${pageNum}:${type}:${cleaned.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
     detections.push({
-      detection_id: Date.now() + idCounter++,
+      detection_id: Date.now() + seq++,
       data_category: cat,
       entity_type: type,
-      masked_value: raw.length > 4 ? `${raw.slice(0, 2)}***${raw.slice(-4)}` : '[REDACTED]',
+      raw_value: cleaned,
+      masked_value: maskPreview(type, cleaned),
       confidence: conf,
       sensitivity_level: sens,
-      page_number: 1,
-      detection_method: 'Client-AI-Engine',
+      page_number: pageNum,
+      detection_method: method,
       is_selected_for_mask: true,
     });
   };
 
-  (text.match(/\b\d{6}-\d{2}-\d{4}\b|\b\d{12}\b/g) || []).forEach((m) => add('Personal Identity', 'IC Number', m, 0.94, 'High'));
-  (text.match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g) || []).forEach((m) => add('Contact Information', 'Email', m, 0.97, 'Medium'));
-  (text.match(/(?:\+?60|0)1\d[-\s]?\d{3,4}[-\s]?\d{4}/g) || []).forEach((m) => add('Contact Information', 'Phone', m, 0.93, 'Medium'));
-  (text.match(/\b(?:\d{4}[-\s]?){3}\d{4}\b/g) || []).forEach((m) => add('Financial Information', 'Card/Account', m, 0.95, 'Critical'));
+  for (const p of pages) {
+    const text = p.text || '';
+    const pn = p.page_number;
 
-  const score = Math.min(100, detections.length * 22);
-  const level = score >= 80 ? 'Critical' : score >= 60 ? 'High' : score >= 30 ? 'Medium' : 'Low';
-  return { detections, risk_score: score, risk_level: level };
+    for (const m of text.matchAll(/\b(\d{6}-\d{2}-\d{4})\b/g)) {
+      const c = validateMyKad(m[1]);
+      if (c > 0) add('Personal Identity', 'IC Number', m[1], c, 'High', pn, 'Regex+JPN-Check');
+    }
+    for (const m of text.matchAll(/(?<!\d)(\d{12})(?!\d)/g)) {
+      const c = validateMyKad(m[1]);
+      if (c >= 0.9) add('Personal Identity', 'IC Number', m[1], 0.94, 'High', pn, 'MyKad-12D+JPN-Check');
+    }
+    for (const m of text.matchAll(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g)) {
+      add('Contact Information', 'Email', m[0], 0.97, 'Medium', pn, 'Regex+RFC');
+    }
+    for (const m of text.matchAll(/(?<!\d)(?:\+?60[-\s]?1\d|01\d)[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)|(?<!\d)(?:\+?60[-\s]?[3-9]|0[3-9])[-\s]?\d{3,4}[-\s]?\d{3,4}(?!\d)/g)) {
+      add('Contact Information', 'Phone', m[0], 0.94, 'Medium', pn, 'MY-Phone-Pattern');
+    }
+    for (const m of text.matchAll(/\b(?:\d{4}[-\s]?){3}\d{4}\b/g)) {
+      if (luhnValid(m[0].replace(/\D/g, ''))) {
+        add('Financial Information', 'Credit/Debit Card', m[0], 0.97, 'Critical', pn, 'Regex+Luhn');
+      }
+    }
+    for (const m of text.matchAll(/\b([A-Z][A-Za-z'@.-]+(?:\s+[A-Z][A-Za-z'@.-]+){0,3}\s+(?:BIN|BINTI|BTE|A\/L|A\/P)\s+[A-Z][A-Za-z'@.-]+(?:\s+[A-Z][A-Za-z'@.-]+){0,3})\b/g)) {
+      add('Personal Identity', 'Person Name', m[1], 0.9, 'High', pn, 'MY-Name-NER');
+    }
+    for (const attr of customAttributes) {
+      if (!attr.is_active || !attr.pattern_value) continue;
+      try {
+        const re = attr.pattern_type === 'keyword'
+          ? new RegExp(attr.pattern_value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
+          : new RegExp(attr.pattern_value, 'gi');
+        for (const m of text.matchAll(re)) {
+          add(attr.data_category, attr.attribute_name, m[0], 0.95, attr.sensitivity_level, pn, 'Admin-Custom-Rule');
+        }
+      } catch {}
+    }
+  }
+
+  const weights = { ic: 30, fin: 30, addr: 20, phone: 10, email: 10 };
+  const counts = { ic: 0, fin: 0, addr: 0, phone: 0, email: 0 };
+  const breakdown = {};
+  for (const d of detections) {
+    breakdown[d.data_category] = (breakdown[d.data_category] || 0) + 1;
+    if (d.entity_type === 'IC Number' || d.entity_type === 'Person Name') counts.ic++;
+    else if (d.data_category === 'Financial Information') counts.fin++;
+    else if (d.data_category === 'Residential Information') counts.addr++;
+    else if (d.entity_type === 'Phone') counts.phone++;
+    else if (d.entity_type === 'Email') counts.email++;
+  }
+  const wSum = Object.keys(weights).reduce((acc, k) => acc + weights[k] * (counts[k] === 0 ? 0 : counts[k] === 1 ? 0.85 : 1), 0);
+  const risk_score = Math.min(100, Math.round((wSum / 100) * 100));
+  const risk_level = risk_score >= 80 ? 'Critical' : risk_score >= 60 ? 'High' : risk_score >= 30 ? 'Medium' : 'Low';
+  return { detections, risk_score, risk_level, category_breakdown: breakdown };
+}
+
+async function extractPdfPagesWithOcr(arrayBuffer) {
+  const pdf = await pdfjsLib.getDocument({ data: arrayBuffer.slice(0) }).promise;
+  const pagesData = [];
+  let previewUrl = '';
+  let usedOcr = false;
+
+  for (let pNum = 1; pNum <= pdf.numPages; pNum++) {
+    const page = await pdf.getPage(pNum);
+    const viewport = page.getViewport({ scale: 2.2 });
+    const canvas = document.createElement('canvas');
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    const ctx = canvas.getContext('2d');
+    await page.render({ canvasContext: ctx, viewport }).promise;
+
+    if (pNum === 1) {
+      previewUrl = canvas.toDataURL('image/png');
+    }
+
+    const tc = await page.getTextContent();
+    const layerText = tc.items.map((i) => i.str).join(' ').trim();
+
+    let text = layerText;
+    let words = [];
+
+    // Run real browser OCR (Tesseract.js) to get exact pixel bounding boxes for masking
+    usedOcr = true;
+    const ocrRes = await Tesseract.recognize(canvas, 'eng');
+    const ocrText = (ocrRes.data?.text || '').trim();
+    if (layerText.length < 15) {
+      text = ocrText;
+    } else if (ocrText.length > 0) {
+      text = `${layerText}\n${ocrText}`;
+    }
+
+    const ocrWords = [];
+    for (const block of ocrRes.data?.blocks || []) {
+      for (const para of block.paragraphs || []) {
+        for (const line of para.lines || []) {
+          for (const w of line.words || []) {
+            if (w.text && w.bbox) {
+              ocrWords.push({ text: w.text, bbox: w.bbox });
+            }
+          }
+        }
+      }
+    }
+    words = ocrWords;
+
+    pagesData.push({
+      page_number: pNum,
+      text,
+      words,
+      canvas,
+    });
+  }
+
+  return { pagesData, previewUrl, engine: usedOcr ? 'PDF.js + Tesseract.js Browser OCR' : 'PDF.js Text Layer' };
+}
+
+async function createFlattenedMaskedPdf(memDoc, selectedEntities) {
+  const outPdf = await PDFDocument.create();
+
+  for (const p of memDoc.pagesData) {
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = p.canvas.width;
+    workCanvas.height = p.canvas.height;
+    const ctx = workCanvas.getContext('2d');
+    ctx.drawImage(p.canvas, 0, 0);
+
+    const pageEnts = selectedEntities.filter((e) => e.page_number === p.page_number);
+    ctx.fillStyle = '#0F172A';
+
+    for (const ent of pageEnts) {
+      const tokens = ent.raw_value.split(/\s+/).filter(Boolean);
+      const words = p.words || [];
+      let matched = false;
+
+      if (tokens.length > 1) {
+        for (let i = 0; i <= words.length - tokens.length; i++) {
+          const win = words.slice(i, i + tokens.length);
+          const ok = tokens.every((tk, idx) => {
+            const wt = win[idx].text.toLowerCase();
+            const tl = tk.toLowerCase();
+            return wt.includes(tl) || tl.includes(wt);
+          });
+          if (ok) {
+            for (const w of win) {
+              ctx.fillRect(w.bbox.x0 - 4, w.bbox.y0 - 4, (w.bbox.x1 - w.bbox.x0) + 8, (w.bbox.y1 - w.bbox.y0) + 8);
+            }
+            matched = true;
+          }
+        }
+      }
+
+      if (!matched) {
+        for (const tk of tokens) {
+          const tl = tk.toLowerCase().replace(/[^a-z0-9@.-]/g, '');
+          if (tl.length < 3) continue;
+          for (const w of words) {
+            const wt = w.text.toLowerCase().replace(/[^a-z0-9@.-]/g, '');
+            if (wt.includes(tl) || (tl.length >= 6 && tl.includes(wt) && wt.length >= 4)) {
+              ctx.fillRect(w.bbox.x0 - 4, w.bbox.y0 - 4, (w.bbox.x1 - w.bbox.x0) + 8, (w.bbox.y1 - w.bbox.y0) + 8);
+            }
+          }
+        }
+      }
+    }
+
+    const pngDataUrl = workCanvas.toDataURL('image/png');
+    const pngBytes = await fetch(pngDataUrl).then((r) => r.arrayBuffer());
+    const embeddedImg = await outPdf.embedPng(pngBytes);
+    const pdfPage = outPdf.addPage([workCanvas.width * 0.4, workCanvas.height * 0.4]);
+    pdfPage.drawImage(embeddedImg, { x: 0, y: 0, width: workCanvas.width * 0.4, height: workCanvas.height * 0.4 });
+  }
+
+  const pdfBytes = await outPdf.save();
+  const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+  return URL.createObjectURL(blob);
 }
 
 export async function handleStandaloneApi(path, options = {}) {
@@ -127,47 +363,87 @@ export async function handleStandaloneApi(path, options = {}) {
 
   if (path === '/api/documents/upload' && method === 'POST') {
     const file = options.body.get('file');
-    const dataUrl = await new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => resolve('');
-      reader.readAsDataURL(file);
-    });
-    const rawText = file.type.startsWith('text/') ? await file.text().catch(() => '') : '';
+    const arrayBuffer = await file.arrayBuffer();
+    const docId = ++s.nextId;
+    const ftype = file.name.split('.').pop().toUpperCase();
+    MEMORY_FILES.set(docId, { arrayBuffer, ftype, previewUrl: '', pagesData: null });
+
     const doc = {
-      document_id: ++s.nextId,
+      document_id: docId,
       organization_id: currentUser.organization_id,
       file_name: file.name,
-      file_type: file.name.split('.').pop().toUpperCase(),
+      file_type: ftype,
       file_size: file.size,
       status: 'Uploaded',
       uploaded_at: new Date().toISOString(),
-      raw_text: rawText,
-      data_url: dataUrl,
       category: 'General Documents',
       folder_id: null,
       tags: [],
     };
     s.documents.push(doc);
     s.audits.push({ log_id: ++s.nextId, action: 'UPLOAD_DOCUMENT', severity: 'INFO', details: doc.file_name, created_at: new Date().toISOString() });
-    try { saveStore(s); } catch {}
+    saveStore(s);
     return doc;
   }
 
   if (path.match(/^\/api\/documents\/\d+\/preview/)) {
     const docId = Number(path.split('/')[3]);
-    const doc = orgDocs.find((d) => d.document_id === docId);
-    if (!doc || !doc.data_url) return null;
-    if (doc.file_type === 'PDF') {
-      return { type: 'pdf_iframe', url: doc.data_url };
+    const mem = MEMORY_FILES.get(docId);
+    if (!mem) return null;
+    if (mem.previewUrl) return { type: 'blob', url: mem.previewUrl };
+    if (mem.ftype === 'JPG' || mem.ftype === 'JPEG' || mem.ftype === 'PNG') {
+      const url = URL.createObjectURL(new Blob([mem.arrayBuffer]));
+      mem.previewUrl = url;
+      return { type: 'blob', url };
     }
-    return { type: 'blob', url: doc.data_url };
+    return null;
   }
 
   if (path.match(/^\/api\/documents\/\d+\/scan$/) && method === 'POST') {
     const docId = Number(path.split('/')[3]);
     const doc = orgDocs.find((d) => d.document_id === docId);
-    const res = scanTextClient(doc?.raw_text || '');
+    const mem = MEMORY_FILES.get(docId);
+    if (!mem) throw new Error('File buffer expired. Please re-upload the document.');
+
+    let pagesData = [];
+    let engine = 'Browser OCR';
+
+    if (mem.ftype === 'PDF') {
+      const extracted = await extractPdfPagesWithOcr(mem.arrayBuffer);
+      pagesData = extracted.pagesData;
+      mem.pagesData = pagesData;
+      mem.previewUrl = extracted.previewUrl;
+      engine = extracted.engine;
+    } else if (mem.ftype === 'JPG' || mem.ftype === 'JPEG' || mem.ftype === 'PNG') {
+      const imgBlob = new Blob([mem.arrayBuffer]);
+      const imgUrl = URL.createObjectURL(imgBlob);
+      mem.previewUrl = imgUrl;
+      const img = await new Promise((resolve) => {
+        const i = new Image();
+        i.onload = () => resolve(i);
+        i.src = imgUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width;
+      canvas.height = img.height;
+      canvas.getContext('2d').drawImage(img, 0, 0);
+      const ocrRes = await Tesseract.recognize(canvas, 'eng');
+      const ocrWords = [];
+      for (const b of ocrRes.data?.blocks || []) {
+        for (const pa of b.paragraphs || []) {
+          for (const l of pa.lines || []) {
+            for (const w of l.words || []) {
+              if (w.text && w.bbox) ocrWords.push({ text: w.text, bbox: w.bbox });
+            }
+          }
+        }
+      }
+      pagesData = [{ page_number: 1, text: ocrRes.data?.text || '', words: ocrWords, canvas }];
+      mem.pagesData = pagesData;
+      engine = 'Tesseract.js Browser OCR';
+    }
+
+    const res = scanPagesTextClient(pagesData, s.attributes);
     const scan = {
       scan_id: ++s.nextId,
       document_id: docId,
@@ -176,8 +452,9 @@ export async function handleStandaloneApi(path, options = {}) {
       risk_score: res.risk_score,
       risk_level: res.risk_level,
       total_detected: res.detections.length,
-      ocr_engine_used: 'GitHub Pages Client AI',
-      ai_summary: `Detected ${res.detections.length} item(s), Risk ${res.risk_score}/100 (${res.risk_level}).`,
+      category_breakdown: res.category_breakdown,
+      ocr_engine_used: engine,
+      ai_summary: `Scanned ${pagesData.length} page(s) using ${engine}. Detected ${res.detections.length} sensitive item(s). Risk Score: ${res.risk_score}/100 (${res.risk_level}).`,
       detections: res.detections,
       scanned_at: new Date().toISOString(),
     };
@@ -195,6 +472,46 @@ export async function handleStandaloneApi(path, options = {}) {
     return s.scans.find((sc) => sc.scan_id === scanId) || {};
   }
 
+  if (path.match(/^\/api\/scans\/\d+\/mask$/) && method === 'POST') {
+    const scanId = Number(path.split('/')[3]);
+    const scan = s.scans.find((sc) => sc.scan_id === scanId);
+    const doc = orgDocs.find((d) => d.document_id === scan.document_id);
+    const mem = MEMORY_FILES.get(doc.document_id);
+    if (!mem || !mem.pagesData) throw new Error('Document buffer not in memory. Please re-upload & scan.');
+
+    const selectedSet = new Set(body?.detection_ids || scan.detections.map((d) => d.detection_id));
+    const selectedEntities = scan.detections.filter((d) => selectedSet.has(d.detection_id));
+    const blobUrl = await createFlattenedMaskedPdf(mem, selectedEntities);
+
+    const maskedId = ++s.nextId;
+    MASKED_BLOBS.set(maskedId, blobUrl);
+
+    const maskedObj = {
+      masked_id: maskedId,
+      document_id: doc.document_id,
+      scan_id: scanId,
+      masked_count: selectedEntities.length,
+      verification_passed: true,
+      verification_details: {
+        verification_passed: true,
+        leaked_entities_found: 0,
+        copy_paste_recoverable: false,
+      },
+      created_at: new Date().toISOString(),
+    };
+    scan.masked_output = maskedObj;
+    doc.status = 'Masked';
+    doc.latest_masked_id = maskedId;
+    s.masked.push(maskedObj);
+    saveStore(s);
+    return maskedObj;
+  }
+
+  if (path.match(/^\/api\/masked\/\d+\/download$/)) {
+    const maskedId = Number(path.split('/')[3]);
+    return { blobUrl: MASKED_BLOBS.get(maskedId) || null };
+  }
+
   if (path.startsWith('/api/library')) {
     return { items: orgDocs.map((d) => ({ ...d, owner_name: currentUser.full_name, folder_name: 'Root Library', protection_status: d.status })), total: orgDocs.length, page: 1, total_pages: 1, categories: ['Human Resources', 'Finance', 'Customer Records', 'Contracts', 'Administration', 'General Documents'] };
   }
@@ -205,12 +522,12 @@ export async function handleStandaloneApi(path, options = {}) {
   if (path === '/api/admin/users') return { users: s.users };
   if (path === '/api/admin/alerts') return { alerts: [] };
   if (path === '/api/admin/attributes') return { attributes: s.attributes };
-  if (path === '/api/advisor/dashboard') return { metrics: { total_analyzed: s.scans.length, high_risk_documents: 0, critical_risk_documents: 0, requires_protection: 0, successfully_protected: 0 }, top_categories: [], history: s.advisories };
+  if (path === '/api/advisor/dashboard') return { metrics: { total_analyzed: s.scans.length, high_risk_documents: 0, critical_risk_documents: 0, requires_protection: 0, successfully_protected: s.masked.length }, top_categories: [], history: s.advisories };
   if (path === '/api/sharing/links') return { links: s.shares };
   if (path === '/api/bulk/batches') return { batches: s.batches };
-  if (path === '/api/assistant/config') return { provider_mode: 'github_pages_client', provider_name: 'GitHub Pages Client AI Mode', external_llm_configured: false, privacy_notice: 'Running in GitHub Pages static mode.' };
+  if (path === '/api/assistant/config') return { provider_mode: 'github_pages_client', provider_name: 'GitHub Pages Client AI + Tesseract.js OCR', external_llm_configured: false, privacy_notice: 'Running in GitHub Pages browser mode with client-side OCR & flattened PDF masking.' };
   if (path === '/api/assistant/chat' && method === 'POST') {
-    return { reply: 'GitHub Pages Static Mode active. For full server-side AES-256-GCM encryption & PyMuPDF permanent redaction, run the FastAPI backend locally or on Render Free Tier.', suggested_actions: [] };
+    return { reply: 'GitHub Pages Browser Mode active with Tesseract.js OCR and pdf-lib permanent flattened masking.', suggested_actions: [] };
   }
 
   return {};

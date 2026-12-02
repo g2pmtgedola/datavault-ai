@@ -152,6 +152,19 @@ export const api = {
     return { type: 'blob', url: URL.createObjectURL(blob) };
   },
   downloadFile: async (path, filename) => {
+    if (IS_GITHUB_PAGES) {
+      const res = await handleStandaloneApi(path, { method: 'GET' });
+      if (res && res.blobUrl) {
+        const a = document.createElement('a');
+        a.href = res.blobUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return;
+      }
+      throw new Error('File not available in browser memory.');
+    }
     const res = await request(path, { method: 'GET' });
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
