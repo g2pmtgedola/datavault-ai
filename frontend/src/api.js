@@ -1,4 +1,7 @@
+import { handleStandaloneApi } from './standaloneEngine';
+
 const TOKEN_KEY = 'datavault_jwt_token';
+const IS_GITHUB_PAGES = typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
 
 export function getToken() {
   return localStorage.getItem(TOKEN_KEY);
@@ -10,6 +13,10 @@ export function setToken(token) {
 }
 
 async function request(path, options = {}) {
+  if (IS_GITHUB_PAGES) {
+    return handleStandaloneApi(path, options);
+  }
+
   const token = getToken();
   const headers = { ...(options.headers || {}) };
   if (token) {

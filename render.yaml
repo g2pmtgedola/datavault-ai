@@ -2,15 +2,9 @@ services:
   - type: web
     name: datavault-ai
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /api/health
-    disk:
-      name: datavault-storage
-      mountPath: /app/data
-      sizeGB: 1
     envVars:
-      - key: DATAVAULT_DATA_DIR
-        value: /app/data
       - key: DATAVAULT_JWT_SECRET
         generateValue: true
       - key: DATAVAULT_AES_KEY
